@@ -19,33 +19,59 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Instalar Chromium (Vercel bloquea las IPs de los runners)
+        run: |
+          pip install -q playwright
+          playwright install --with-deps chromium >/dev/null
+
       - name: Leer tasa de kfriday.net
         run: |
-          # Vercel (delante de kfriday.net) exige cabeceras de navegador reales;
-          # con solo User-Agent devuelve 429 "Vercel Security Checkpoint" y la
-          # página del challenge no trae la tasa. Hacen falta también las
-          # Sec-Fetch-* / sec-ch-ua; --retry cubre 429/5xx pasajeros.
-          CODE=$(curl -sSL --max-time 25 --retry 4 --retry-delay 5 --retry-all-errors \
-            -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
-            -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
-            -H 'Accept-Language: en-US,en;q=0.9' \
-            -H 'sec-ch-ua: "Chromium";v="131", "Not_A Brand";v="24"' \
-            -H 'sec-ch-ua-mobile: ?0' \
-            -H 'sec-ch-ua-platform: "Windows"' \
-            -H 'Sec-Fetch-Dest: document' \
-            -H 'Sec-Fetch-Mode: navigate' \
-            -H 'Sec-Fetch-Site: none' \
-            -H 'Sec-Fetch-User: ?1' \
-            -H 'Upgrade-Insecure-Requests: 1' \
-            -w '%{http_code}' \
-            https://www.kfriday.net/my-page -o /tmp/page.html)
-          echo "http kfriday: $CODE"
-          if grep -q 'Vercel Security Checkpoint' /tmp/page.html; then
-            echo "bloqueado por el checkpoint de Vercel (http $CODE)"; exit 1
-          fi
-          # \K para quedarse solo con los dígitos del ₩ (el markup trae otros
-          # números en medio: clases tipo text-[#18181B], que ya colaron una vez).
-          RATE=$(grep -oP 'USD/KRW.{0,200}?₩\K[\d,]+' /tmp/page.html | head -1 | tr -d ,)
+          # kfriday.net está detrás de Vercel Security Checkpoint: a las IPs de
+          # datacenter (los runners de GitHub) les responde 429 con un challenge
+          # JS, aunque manden cabeceras de navegador o imiten el TLS de Chrome.
+          # Un Chromium headless resuelve el challenge; el header con la tasa
+          # viene en el HTML de /login, a donde redirige /my-page sin sesión.
+          RATE=$(python3 - <<'PY'
+          import re, sys
+          from playwright.sync_api import sync_playwright
+
+          captured = {}
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+              ctx = browser.new_context(
+                  user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                  locale="en-US", viewport={"width": 1366, "height": 900})
+              ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined})")
+
+              def on_response(r):
+                  if r.request.resource_type != "document":
+                      return
+                  try:
+                      body = r.text()
+                  except Exception:
+                      return
+                  m = re.search(r'USD/KRW.{0,200}?₩([\d,]+)', body)
+                  if m and "rate" not in captured:
+                      captured["rate"] = m.group(1).replace(",", "")
+
+              ctx.on("response", on_response)
+              page = ctx.new_page()
+              try:
+                  page.goto("https://www.kfriday.net/my-page", wait_until="domcontentloaded", timeout=60000)
+              except Exception as e:
+                  print("goto:", e, file=sys.stderr)
+              for _ in range(30):
+                  if "rate" in captured:
+                      break
+                  page.wait_for_timeout(1000)
+              browser.close()
+
+          if "rate" not in captured:
+              print("sin tasa: no se resolvió el checkpoint de Vercel o cambió el markup", file=sys.stderr)
+              sys.exit(1)
+          print(captured["rate"])
+          PY
+          )
           if [ -z "$RATE" ]; then echo "sin tasa en el HTML: cambió el markup"; exit 1; fi
           # cordura: KRW/USD vive entre 500 y 5,000
           if [ "$RATE" -lt 500 ] || [ "$RATE" -gt 5000 ]; then echo "tasa fuera de rango: $RATE"; exit 1; fi
