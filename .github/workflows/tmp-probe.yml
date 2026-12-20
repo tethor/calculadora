@@ -6,41 +6,43 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     steps:
-      - name: probe curl
+      - name: probe other hosts and translate proxy
         run: |
-          code=$(curl -sSL --max-time 25 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
-            -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
-            -H 'Accept-Language: en-US,en;q=0.9' \
-            -H 'sec-ch-ua: "Chromium";v="131", "Not_A Brand";v="24"' \
-            -H 'sec-ch-ua-mobile: ?0' \
-            -H 'sec-ch-ua-platform: "Windows"' \
-            -H 'Sec-Fetch-Dest: document' -H 'Sec-Fetch-Mode: navigate' \
-            -H 'Sec-Fetch-Site: none' -H 'Sec-Fetch-User: ?1' \
-            -H 'Upgrade-Insecure-Requests: 1' \
-            -o /tmp/a.html -w '%{http_code}' https://www.kfriday.net/my-page)
-          echo "curl direct: http=$code usd=$(grep -c 'USD/KRW' /tmp/a.html) chal=$(grep -c 'Vercel Security Checkpoint' /tmp/a.html)"
+          probe() {
+            code=$(curl -sL --max-time 30 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
+              -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
+              -H 'Accept-Language: en-US,en;q=0.9' \
+              -H 'Sec-Fetch-Dest: document' -H 'Sec-Fetch-Mode: navigate' \
+              -H 'Sec-Fetch-Site: none' -H 'Sec-Fetch-User: ?1' \
+              -H 'Upgrade-Insecure-Requests: 1' \
+              -o /tmp/p.html -w '%{http_code}' "$1")
+            echo "$1 -> http=$code usd=$(grep -c 'USD/KRW' /tmp/p.html) rate=$(grep -oP 'USD/KRW.{0,200}?₩\K[\d,]+' /tmp/p.html | head -1) chal=$(grep -c 'Vercel Security Checkpoint' /tmp/p.html)"
+          }
+          probe "https://www.kfriday.net/"
+          probe "https://kfriday.net/"
+          probe "https://www.kfriday.net/fee-calculator"
+          probe "https://www-kfriday-net.translate.goog/my-page?_x_tr_sl=en&_x_tr_tl=es&_x_tr_hl=en"
+          probe "https://api.allorigins.win/get?url=https%3A%2F%2Fwww.kfriday.net%2Fmy-page"
 
-      - name: probe curl_cffi
+      - name: probe playwright
         run: |
-          pip install -q curl_cffi
+          pip install -q playwright
+          playwright install --with-deps chromium >/dev/null 2>&1
           python3 - <<'PY'
           import re
-          from curl_cffi import requests
-          for imp in ("chrome", "chrome131", "safari"):
-              try:
-                  r = requests.get("https://www.kfriday.net/my-page", impersonate=imp, timeout=30)
-                  m = re.search(r'USD/KRW.{0,200}?₩([\d,]+)', r.text)
-                  print(f"curl_cffi[{imp}]: http={r.status_code} len={len(r.text)} rate={m.group(1) if m else None}")
-              except Exception as e:
-                  print(f"curl_cffi[{imp}]: ERR {e}")
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              b = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+              ctx = b.new_context(
+                  user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                  locale="en-US", viewport={"width": 1366, "height": 900})
+              ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined})")
+              pg = ctx.new_page()
+              r = pg.goto("https://www.kfriday.net/my-page", wait_until="domcontentloaded", timeout=60000)
+              pg.wait_for_timeout(10000)
+              html = pg.content()
+              m = re.search(r'USD/KRW.{0,200}?₩([\d,]+)', html)
+              print(f"playwright: status={r.status if r else None} len={len(html)} url={pg.url} rate={m.group(1) if m else None}")
+              print("playwright title:", pg.title())
+              b.close()
           PY
-
-      - name: probe proxies
-        run: |
-          for u in \
-            "https://api.allorigins.win/raw?url=https%3A%2F%2Fwww.kfriday.net%2Fmy-page" \
-            "https://api.codetabs.com/v1/proxy?quest=https://www.kfriday.net/my-page" \
-            "https://corsproxy.io/?url=https%3A%2F%2Fwww.kfriday.net%2Fmy-page"; do
-            code=$(curl -sL --max-time 30 -o /tmp/p.html -w '%{http_code}' "$u")
-            echo "$u -> http=$code usd=$(grep -c 'USD/KRW' /tmp/p.html) chal=$(grep -c 'Vercel Security Checkpoint' /tmp/p.html)"
-          done
