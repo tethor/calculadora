@@ -17,12 +17,32 @@ jobs:
   rate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Leer tasa de kfriday.net
         run: |
-          curl -sL --max-time 25 -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' \
-            https://www.kfriday.net/my-page -o /tmp/page.html
+          # Vercel (delante de kfriday.net) exige cabeceras de navegador reales;
+          # con solo User-Agent devuelve 429 "Vercel Security Checkpoint" y la
+          # página del challenge no trae la tasa. Hacen falta también las
+          # Sec-Fetch-* / sec-ch-ua; --retry cubre 429/5xx pasajeros.
+          CODE=$(curl -sSL --max-time 25 --retry 4 --retry-delay 5 --retry-all-errors \
+            -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' \
+            -H 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' \
+            -H 'Accept-Language: en-US,en;q=0.9' \
+            -H 'sec-ch-ua: "Chromium";v="131", "Not_A Brand";v="24"' \
+            -H 'sec-ch-ua-mobile: ?0' \
+            -H 'sec-ch-ua-platform: "Windows"' \
+            -H 'Sec-Fetch-Dest: document' \
+            -H 'Sec-Fetch-Mode: navigate' \
+            -H 'Sec-Fetch-Site: none' \
+            -H 'Sec-Fetch-User: ?1' \
+            -H 'Upgrade-Insecure-Requests: 1' \
+            -w '%{http_code}' \
+            https://www.kfriday.net/my-page -o /tmp/page.html)
+          echo "http kfriday: $CODE"
+          if grep -q 'Vercel Security Checkpoint' /tmp/page.html; then
+            echo "bloqueado por el checkpoint de Vercel (http $CODE)"; exit 1
+          fi
           # \K para quedarse solo con los dígitos del ₩ (el markup trae otros
           # números en medio: clases tipo text-[#18181B], que ya colaron una vez).
           RATE=$(grep -oP 'USD/KRW.{0,200}?₩\K[\d,]+' /tmp/page.html | head -1 | tr -d ,)
